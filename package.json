@@ -1,0 +1,17 @@
+{
+  "name": "feishu-wiki-migrator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local web app that migrates a Feishu/Lark Wiki tree from Org A to Org B cleanly and faithfully.",
+  "scripts": {
+    "dev": "npm run dev:server",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "start": "npm --prefix server run start",
+    "test": "npm --prefix server test"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
