@@ -451,6 +451,28 @@ describe('LarkCliAdapter envelope parsing', () => {
     expect(runner.calls[6].args).toContain('3');
   });
 
+  it('calls docs +media-upload with relative path (no @ prefix) and returns fileToken', async () => {
+    const runner = new MockRunner();
+    runner.response = {
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true, data: { file_token: 'wb_img_dst_123' } }),
+      stderr: '',
+    };
+    const adapter = makeAdapter(runner);
+    const res = await adapter.mediaUpload({
+      filePath: 'media/wb_inner_1.png',
+      parentType: 'whiteboard',
+      parentNode: 'wb_dst_tok',
+      cwd: 'C:\\tmp',
+    });
+    expect(res.fileToken).toBe('wb_img_dst_123');
+    expect(runner.calls[0].args).toContain('+media-upload');
+    expect(runner.calls[0].args).toContain('./media/wb_inner_1.png');
+    expect(runner.calls[0].args).not.toContain('@./media/wb_inner_1.png');
+    expect(runner.calls[0].args).toContain('whiteboard');
+    expect(runner.calls[0].args).toContain('wb_dst_tok');
+  });
+
   it('does not trust exit code 0 when no JSON envelope is produced', async () => {
     const runner = new MockRunner();
     runner.response = { exitCode: 0, stdout: 'garbage output', stderr: '' };

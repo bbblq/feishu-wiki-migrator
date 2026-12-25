@@ -14,9 +14,15 @@
 
 import { parseSheetTokenPair, type EmbeddedSheetSnapshot } from './embeddedSheet';
 
+export interface WhiteboardInnerImage {
+  sourceImageToken: string;
+  localRelPath: string;
+}
+
 export interface NativeWhiteboardExport {
   format: 'raw' | 'svg';
   relPath: string;
+  innerImages?: WhiteboardInnerImage[];
 }
 
 export interface XmlTransformInput {
@@ -41,7 +47,11 @@ export interface XmlTransformResult {
   driveCreateXml: string;
   hasSubPageList: boolean;
   /** Raw whiteboard JSON payloads in document order, to apply to `new_blocks` (type=whiteboard) after `docs +create`. */
-  rawWhiteboardPayloads: Array<{ sourceToken: string; relPath: string }>;
+  rawWhiteboardPayloads: Array<{
+    sourceToken: string;
+    relPath: string;
+    innerImages?: WhiteboardInnerImage[];
+  }>;
   /** Embedded sheet snapshots in document order, to populate into newly created blank `<sheet>` blocks after `docs +create`. */
   embeddedSheetPayloads: Array<{
     sourceToken: string;
@@ -78,7 +88,7 @@ function unescapeXmlAttr(text: string): string {
 }
 
 /** Parse attributes from a tag attribute string into a key->value map (unescaped). */
-function parseAttrs(attrString: string): Record<string, string> {
+export function parseAttrs(attrString: string): Record<string, string> {
   const attrs: Record<string, string> = {};
   const re = /([a-zA-Z_][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   let match: RegExpExecArray | null;
@@ -101,7 +111,7 @@ function serializeAttrs(attrs: Record<string, string>): string {
 }
 
 /** Resolve attributes referenced via `ref="..."` in `referenceMap`. */
-function resolveRefAttrs(
+export function resolveRefAttrs(
   attrs: Record<string, string>,
   preferredGroups: string[],
   referenceMap?: Record<string, Record<string, Record<string, unknown>>>,
@@ -256,7 +266,11 @@ export function rewriteXmlInternalLinks(
 export async function transformDocxXml(input: XmlTransformInput): Promise<XmlTransformResult> {
   const warnings: string[] = [];
   const unresolvedInternalLinks: string[] = [];
-  const rawWhiteboardPayloads: Array<{ sourceToken: string; relPath: string }> = [];
+  const rawWhiteboardPayloads: Array<{
+    sourceToken: string;
+    relPath: string;
+    innerImages?: WhiteboardInnerImage[];
+  }> = [];
   const embeddedSheetPayloads: Array<{
     sourceToken: string;
     sourceSheetId: string;
@@ -364,7 +378,11 @@ export async function transformDocxXml(input: XmlTransformInput): Promise<XmlTra
         try {
           const native = await input.exportWhiteboardNative(token);
           if (native?.format === 'raw') {
-            rawWhiteboardPayloads.push({ sourceToken: token, relPath: native.relPath });
+            rawWhiteboardPayloads.push({
+              sourceToken: token,
+              relPath: native.relPath,
+              innerImages: native.innerImages,
+            });
             return '<whiteboard type="blank"/>';
           }
           if (native?.format === 'svg') {
@@ -449,6 +467,13 @@ export async function transformDocxXml(input: XmlTransformInput): Promise<XmlTra
     xml = linkPass.xml;
     rewrittenLinkCount += linkPass.rewrittenLinkCount;
     unresolvedInternalLinks.push(...linkPass.unresolvedInternalLinks);
+  }
+
+  // 6b. Unwrap <synced-source> / <synced_source> container tags (preserve inner content verbatim)
+  const SYNCED_SOURCE_RE = /<synced[-_]source\b[^>]*>([\s\S]*?)<\/synced[-_]source>/gi;
+  while (SYNCED_SOURCE_RE.test(xml)) {
+    SYNCED_SOURCE_RE.lastIndex = 0;
+    xml = xml.replace(SYNCED_SOURCE_RE, '$1');
   }
 
   // 7. Unsupported cross-org embedded blocks: <synced_reference>, <vc-transcribe-tab>

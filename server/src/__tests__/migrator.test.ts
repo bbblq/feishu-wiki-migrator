@@ -5,7 +5,14 @@ import path from 'node:path';
 
 import { LarkCliAdapter, LarkCliError } from '../lark/cliAdapter';
 import { JobStore } from '../store/jobStore';
-import { MigrationEngine, buildMigrationReport, formatMappingCsv } from '../engine/migrator';
+import {
+  MigrationEngine,
+  buildMigrationReport,
+  detectImageExtension,
+  extractWhiteboardImageTokens,
+  formatMappingCsv,
+  prepareWhiteboardRawJsonForTarget,
+} from '../engine/migrator';
 
 function createMockAdapters() {
   const createdOrder: string[] = [];
@@ -920,5 +927,331 @@ describe('MigrationEngine', () => {
         targetParentToken: 'wk_dst_new_file_设备台账.xlsx',
       }),
     );
+  });
+
+  it('prepares whiteboard raw JSON natively: rewrites image tokens, strips open_ids, and detaches non-container parents', () => {
+    expect(detectImageExtension(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe('.png');
+    expect(detectImageExtension(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe('.jpg');
+
+    const raw = JSON.stringify({
+      nodes: [
+        { id: 'grp1', type: 'group', x: 10, y: 20, children: ['img_grp'] },
+        { id: 'img_grp', type: 'image', parent_id: 'grp1', x: 5, y: 6, image: { token: 'org_a_img_1' } },
+        { id: 'mm1', type: 'mind_map', x: 100, y: 200, children: ['img_mm'] },
+        { id: 'img_mm', type: 'image', parent_id: 'mm1', x: 15, y: 25, image: { token: 'org_a_img_2' } },
+        { id: 's1', type: 'sticky_note', sticky_note: { show_author_info: true, user_id: 'ou_1234abcdef' } },
+      ],
+    });
+
+    expect(extractWhiteboardImageTokens(raw)).toEqual(['org_a_img_1', 'org_a_img_2']);
+
+    const ready = JSON.parse(
+      prepareWhiteboardRawJsonForTarget(raw, {
+        org_a_img_1: 'org_b_img_1',
+        org_a_img_2: 'org_b_img_2',
+      }),
+    ) as { nodes: Array<Record<string, unknown>> };
+
+    const byId = new Map(ready.nodes.map((n) => [n.id, n]));
+    // Valid group container preserved and image token rewritten
+    expect((byId.get('img_grp')!.image as Record<string, string>).token).toBe('org_b_img_1');
+    expect(byId.get('img_grp')!.parent_id).toBe('grp1');
+    // Non-container mind_map parent detached with canvas coordinates preserved
+    expect((byId.get('img_mm')!.image as Record<string, string>).token).toBe('org_b_img_2');
+    expect(byId.get('img_mm')!.parent_id).toBeUndefined();
+    expect(byId.get('img_mm')!.x).toBe(115);
+    expect(byId.get('img_mm')!.y).toBe(225);
+    expect((byId.get('mm1')!.children as string[])).toEqual([]);
+    // Sticky note open_id stripped & show_author_info disabled when no targetUserOpenId provided
+    expect(byId.get('s1')!.sticky_note).toEqual({ show_author_info: false });
+
+    // With targetUserOpenId: sticky_note.user_id rewritten to Org-B open_id while show_author_info stays false
+    const rawWithMissingUser = JSON.stringify({
+      nodes: [
+        { id: 's1', type: 'sticky_note', sticky_note: { show_author_info: true, user_id: 'ou_1234abcdef' } },
+        { id: 's2', type: 'sticky_note', sticky_note: { show_author_info: true } },
+      ],
+    });
+    const readyWithUser = JSON.parse(
+      prepareWhiteboardRawJsonForTarget(rawWithMissingUser, {}, 'ou_orgb_user_999'),
+    ) as { nodes: Array<Record<string, unknown>> };
+    expect(readyWithUser.nodes[0].sticky_note).toEqual({
+      user_id: 'ou_orgb_user_999',
+      show_author_info: false,
+    });
+    expect(readyWithUser.nodes[1].sticky_note).toEqual({
+      user_id: 'ou_orgb_user_999',
+      show_author_info: false,
+    });
+  });
+
+  it('migrates whiteboard with inner images, sticky notes, and mind_map natively with zero warnings', async () => {
+    const { source, target } = createMockAdapters();
+    let uploadedWbJson = '';
+    let phase3Xml = '';
+
+    (source.fetchDocxXml as ReturnType<typeof vi.fn>).mockResolvedValue({
+      xml: '<title>原生画板全保真</title><whiteboard token="wb_src_1"/><sub-page-list/>',
+      documentId: 'dox_wb',
+      raw: {},
+    });
+
+    (source.mediaDownload as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ outputPath, cwd }: { outputPath: string; cwd: string }) => {
+        const abs = path.resolve(cwd, outputPath.replace(/^\.\//, ''));
+        // Write real PNG magic bytes with no extension (matching lark-cli octet-stream output)
+        await writeFile(abs, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+        return { outputPath, savedPath: abs, raw: {} };
+      },
+    );
+
+    (source as unknown as Record<string, unknown>).whiteboardExport = vi.fn().mockImplementation(
+      async ({ outputPath, cwd }: { outputPath: string; cwd: string }) => {
+        const abs = path.resolve(cwd, outputPath.replace(/^\.\//, ''));
+        await writeFile(
+          abs,
+          JSON.stringify({
+            nodes: [
+              { id: 'mm1', type: 'mind_map', x: 50, y: 80, children: ['i1'] },
+              { id: 'i1', type: 'image', parent_id: 'mm1', x: 10, y: 20, image: { token: 'old_inner_tok' } },
+              { id: 's1', type: 'sticky_note', sticky_note: { show_author_info: true, user_id: 'ou_abcd1234' } },
+            ],
+          }),
+          'utf8',
+        );
+        return { outputPath, savedPath: abs, raw: {} };
+      },
+    );
+
+    (target.createDocxFromXml as ReturnType<typeof vi.fn>).mockResolvedValue({
+      objToken: 'new_docx_wb',
+      url: 'https://org-b.feishu.cn/docx/new_docx_wb',
+      newBlocks: [{ blockId: 'b_wb', blockType: 'whiteboard', blockToken: 'dst_wb_tok' }],
+      raw: {},
+    });
+
+    const mediaUploadMock = vi.fn().mockResolvedValue({ fileToken: 'new_inner_tok', raw: {} });
+    const wbUpdateMock = vi.fn().mockImplementation(
+      async ({ sourcePath, cwd }: { sourcePath: string; cwd: string }) => {
+        uploadedWbJson = await readFile(path.resolve(cwd, sourcePath.replace(/^\.\//, '')), 'utf8');
+        return {};
+      },
+    );
+    Object.assign(target, {
+      authStatus: vi.fn().mockResolvedValue({ openId: 'ou_orgb_user_999' }),
+      mediaUpload: mediaUploadMock,
+      whiteboardUpdate: wbUpdateMock,
+    });
+
+    (target.updateDocxOverwriteXml as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ xmlPath, cwd }: { xmlPath: string; cwd: string }) => {
+        phase3Xml = await readFile(path.resolve(cwd, xmlPath.replace(/^\.\//, '')), 'utf8');
+        return {};
+      },
+    );
+
+    const job = await jobStore.createJob(
+      { docxMode: 'xml-first', copyCovers: false, rewriteLinks: false, retryLimit: 1, concurrency: 1 },
+      {
+        jobId: 'job-wb-native-full',
+        sourceSpaceId: 'sp_src',
+        targetSpaceId: 'sp_dst',
+        nodes: [
+          {
+            nodeToken: 'wk_wb_native',
+            title: '原生画板全保真',
+            nodeType: 'origin',
+            objType: 'docx',
+            sourceObjToken: 'dox_wb',
+            order: 0,
+            status: 'pending',
+            attempts: 0,
+          },
+        ],
+      },
+    );
+
+    const finished = await engine.run(job.jobId, { source, target });
+    expect(finished.status).toBe('completed');
+    expect(finished.nodes[0].warnings).toBeUndefined();
+
+    // Inner image uploaded with .png extension and parent_type=whiteboard to new whiteboard token!
+    expect(mediaUploadMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filePath: expect.stringMatching(/\.png$/),
+        parentType: 'whiteboard',
+        parentNode: 'dst_wb_tok',
+      }),
+    );
+
+    // Final raw JSON written natively with new token, no open_id, detached mind_map child!
+    const finalParsed = JSON.parse(uploadedWbJson) as { nodes: Array<Record<string, unknown>> };
+    const imgNode = finalParsed.nodes.find((n) => n.id === 'i1')!;
+    const stickyNode = finalParsed.nodes.find((n) => n.id === 's1')!;
+    expect((imgNode.image as Record<string, string>).token).toBe('new_inner_tok');
+    expect(imgNode.parent_id).toBeUndefined();
+    expect(imgNode.x).toBe(60);
+    expect(imgNode.y).toBe(100);
+    expect(stickyNode.sticky_note).toEqual({ user_id: 'ou_orgb_user_999', show_author_info: false });
+
+    // Phase 3 XML protected with Org-B whiteboard src token!
+    expect(phase3Xml).toContain('<whiteboard src="dst_wb_tok"/>');
+    expect(phase3Xml).not.toContain('<whiteboard type="blank"/>');
+    expect(phase3Xml).toContain('<sub-page-list/>');
+  });
+
+  it('repairDegradedNodes upgrades word-fallback docs in place and repairs failed native whiteboards without duplicates', async () => {
+    const { source, target } = createMockAdapters();
+    let repairedXmlA = '';
+    let uploadedWbJsonB = '';
+
+    (source.fetchDocxXml as ReturnType<typeof vi.fn>).mockImplementation(async (doc: string) => {
+      if (doc.includes('wk_fb_doc')) {
+        return {
+          xml: '<title>周报W04</title><synced-source id="ss1"><p>同步块正文</p><figure view-type="Card"><source token="att_ss1" name="周报附件.pdf"/></figure></synced-source>',
+          documentId: 'dox_fb_src',
+          raw: {},
+        };
+      }
+      return {
+        xml: '<title>架构图文档</title><whiteboard token="wb_src_b1"/>',
+        documentId: 'dox_wb_src',
+        raw: {},
+      };
+    });
+
+    (source.mediaDownload as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ token, outputPath, cwd }: { token: string; outputPath: string; cwd: string }) => {
+        const abs = path.resolve(cwd, outputPath.replace(/^\.\//, ''));
+        if (token === 'wb_img_b1') {
+          await writeFile(abs, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+        } else {
+          await writeFile(abs, 'pdf-bytes');
+        }
+        return { outputPath, savedPath: abs, raw: {} };
+      },
+    );
+
+    (source as unknown as Record<string, unknown>).whiteboardExport = vi.fn().mockImplementation(
+      async ({ outputPath, cwd }: { outputPath: string; cwd: string }) => {
+        const abs = path.resolve(cwd, outputPath.replace(/^\.\//, ''));
+        await writeFile(
+          abs,
+          JSON.stringify({
+            nodes: [
+              { id: 'n_img', type: 'image', x: 0, y: 0, image: { token: 'wb_img_b1' } },
+            ],
+          }),
+          'utf8',
+        );
+        return { outputPath, savedPath: abs, raw: {} };
+      },
+    );
+
+    (target.updateDocxOverwriteXml as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ xmlPath, cwd }: { xmlPath: string; cwd: string }) => {
+        repairedXmlA = await readFile(path.resolve(cwd, xmlPath.replace(/^\.\//, '')), 'utf8');
+        return {};
+      },
+    );
+
+    const mediaUploadMock = vi.fn().mockResolvedValue({ fileToken: 'dst_wb_img_b1', raw: {} });
+    const wbUpdateMock = vi.fn().mockImplementation(
+      async ({ sourcePath, cwd }: { sourcePath: string; cwd: string }) => {
+        uploadedWbJsonB = await readFile(path.resolve(cwd, sourcePath.replace(/^\.\//, '')), 'utf8');
+        return {};
+      },
+    );
+    Object.assign(target, {
+      fetchDocxXml: vi.fn().mockResolvedValue({
+        xml: '<title>架构图文档</title><whiteboard src="wb_dst_b1"/>',
+        documentId: 'dst_obj_b',
+        raw: {},
+      }),
+      mediaUpload: mediaUploadMock,
+      whiteboardUpdate: wbUpdateMock,
+    });
+
+    const job = await jobStore.createJob(
+      { docxMode: 'xml-first', copyCovers: false, rewriteLinks: true, retryLimit: 1, concurrency: 2 },
+      {
+        jobId: 'job-repair-degraded',
+        sourceSpaceId: 'sp_src',
+        targetSpaceId: 'sp_dst',
+        nodes: [
+          {
+            nodeToken: 'wk_fb_doc',
+            title: '周报W04',
+            nodeType: 'origin',
+            objType: 'docx',
+            sourceObjToken: 'dox_fb_src',
+            targetNodeToken: 'dst_wk_a',
+            targetObjToken: 'dst_obj_a',
+            targetUrl: 'https://org-b.feishu.cn/wiki/dst_wk_a',
+            strategyUsed: 'word-fallback',
+            warnings: ['XML 高保真写入失败（lark-cli command failed），已自动降级为 Word(.docx) 导出/导入'],
+            status: 'completed',
+            attempts: 1,
+          },
+          {
+            nodeToken: 'wk_wb_doc',
+            title: '架构图文档',
+            nodeType: 'origin',
+            objType: 'docx',
+            sourceObjToken: 'dox_wb_src',
+            targetNodeToken: 'dst_wk_b',
+            targetObjToken: 'dst_obj_b',
+            targetUrl: 'https://org-b.feishu.cn/wiki/dst_wk_b',
+            strategyUsed: 'xml-high-fidelity',
+            warnings: [
+              '原生画板节点回写失败（原 token: wb_src_b1）: invalid image token | code=2891001',
+              '存在未支持的内嵌多维表格（degrade_code=5002）',
+            ],
+            status: 'completed',
+            attempts: 1,
+          },
+        ],
+      },
+    );
+    job.status = 'completed';
+    await jobStore.saveJob(job);
+
+    const finished = await engine.repairDegradedNodes(job.jobId, { source, target }, { timeoutMinutes: 30 });
+    expect(finished.status).toBe('completed');
+
+    // No duplicate docs or wiki mounts created!
+    expect(target.createDocxFromXml).not.toHaveBeenCalled();
+    expect(target.moveToWiki).not.toHaveBeenCalled();
+
+    // Type A upgraded in place with unwrapped <synced-source>
+    const nodeA = finished.nodes.find((n) => n.nodeToken === 'wk_fb_doc')!;
+    expect(nodeA.strategyUsed).toBe('xml-high-fidelity');
+    expect(nodeA.warnings).toBeUndefined();
+    expect(target.updateDocxOverwriteXml).toHaveBeenCalledWith(
+      expect.objectContaining({
+        doc: 'https://org-b.feishu.cn/wiki/dst_wk_a',
+        timeoutMs: 30 * 60_000,
+      }),
+    );
+    expect(repairedXmlA).not.toMatch(/<\/?synced[-_]source\b/i);
+    expect(repairedXmlA).toContain('周报附件.pdf');
+
+    // Type B whiteboard repaired natively in place; unrelated warning preserved!
+    const nodeB = finished.nodes.find((n) => n.nodeToken === 'wk_wb_doc')!;
+    expect(mediaUploadMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filePath: expect.stringMatching(/\.png$/),
+        parentType: 'whiteboard',
+        parentNode: 'wb_dst_b1',
+      }),
+    );
+    expect(wbUpdateMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        whiteboardToken: 'wb_dst_b1',
+        inputFormat: 'raw',
+      }),
+    );
+    expect(uploadedWbJsonB).toContain('dst_wb_img_b1');
+    expect(nodeB.warnings).toEqual(['存在未支持的内嵌多维表格（degrade_code=5002）']);
   });
 });

@@ -50,7 +50,7 @@ export const DEFAULT_AUTH_DOMAINS = [
  * Feishu error code sets for structured retry/error handling.
  */
 const RATE_LIMIT_CODES = new Set(['99991400', '9499']);
-const CONCURRENCY_CONFLICT_CODES = new Set(['232140101', '232140100', '233523001', '10020']);
+const CONCURRENCY_CONFLICT_CODES = new Set(['232140101', '232140100', '233523001', '10020', '1061045']);
 const PERMISSION_DENIED_CODES = new Set(['131006', '1069902']);
 const MISSING_SCOPE_CODES = new Set(['99991679', '99991672']);
 
@@ -1132,6 +1132,34 @@ export class LarkCliAdapter {
           ? data.path
           : undefined;
     return { outputPath: opts.outputPath, savedPath, raw: data };
+  }
+
+  async mediaUpload(opts: {
+    filePath: string;
+    parentType: 'docx_image' | 'docx_file' | 'whiteboard' | 'mindnote_image';
+    parentNode: string;
+    docId?: string;
+    cwd: string;
+    timeoutMs?: number;
+  }): Promise<{ fileToken: string; raw: unknown }> {
+    assertRelativePath(opts.filePath);
+    const args = [
+      ...this.profile(), 'docs', '+media-upload',
+      '--file', ensureDotSlash(opts.filePath),
+      '--parent-type', opts.parentType,
+      '--parent-node', opts.parentNode,
+    ];
+    if (opts.docId) args.push('--doc-id', opts.docId);
+    args.push('--as', this.identityMode, '--format', 'json');
+    const data = await this.executeData<Record<string, unknown>>(args, {
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs ?? LARGE_IO_TIMEOUT_MS,
+    });
+    const fileToken = String(data.file_token ?? data.token ?? data.media_token ?? '');
+    if (!fileToken) {
+      throw new LarkCliError({ message: 'docs +media-upload 未返回 file_token' });
+    }
+    return { fileToken, raw: data };
   }
 
   async resourceDownload(opts: {

@@ -208,6 +208,15 @@ export const api = {
       errors?: string[];
     }>(`/api/jobs/${jobId}/post-fixup`, { method: 'POST' }),
 
+  repairDegraded: (jobId: string, timeoutMinutes?: number) =>
+    apiFetch<{ ok: true; jobId: string; repairing: boolean; timeoutMinutes: number }>(
+      `/api/jobs/${jobId}/repair-degraded`,
+      {
+        method: 'POST',
+        body: JSON.stringify(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
+      },
+    ),
+
   searchUsers: (side: OrgSide, query: string) =>
     apiFetch<{ ok: true; users: ContactUser[] }>(`/api/org/${side}/users/search`, {
       method: 'POST',

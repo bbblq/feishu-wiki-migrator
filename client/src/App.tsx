@@ -9,6 +9,13 @@ import { api, type ExtendedMigrationReport } from './api';
 import { MigrationConsole } from './components/MigrationConsole';
 import { OrgCard } from './components/OrgCard';
 
+function formatLocalDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 19).replace('T', ' ');
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 const DEFAULT_CONFIG: AppConfig = {
   source: {
     brand: 'feishu',
@@ -251,6 +258,17 @@ export function App() {
     }
   };
 
+  const handleRepairDegraded = async () => {
+    if (!activeJob) return;
+    setScanError(null);
+    try {
+      await api.repairDegraded(activeJob.jobId, Math.max(30, options.timeoutMinutes ?? 10));
+      setRunning(true);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleOpenHistoryJob = async (jobId: string) => {
     try {
       const res = await api.getJob(jobId);
@@ -329,7 +347,7 @@ export function App() {
                       {j.sourceSpaceName || j.sourceSpaceId} → {j.targetSpaceName || j.targetSpaceId}
                     </div>
                     <div style={{ fontFamily: 'var(--mono)', fontSize: 11, opacity: 0.78 }}>
-                      进度 {okCount}/{j.nodes.length} · {j.updatedAt.slice(0, 19).replace('T', ' ')}
+                      进度 {okCount}/{j.nodes.length} · {formatLocalDateTime(j.updatedAt)}
                     </div>
                   </button>
                 );
@@ -517,6 +535,7 @@ export function App() {
             onPause={handlePauseJob}
             onCancel={handleCancelJob}
             onRetryFailed={handleRetryFailed}
+            onRepairDegraded={handleRepairDegraded}
             onJobRefresh={(nextJob) => setActiveJob(nextJob)}
           />
         ) : (

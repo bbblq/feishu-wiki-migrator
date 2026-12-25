@@ -24,7 +24,16 @@ interface MigrationConsoleProps {
   onPause: () => void;
   onCancel: () => void;
   onRetryFailed: () => void;
+  onRepairDegraded?: () => void;
   onJobRefresh?: (job: MigrationJob) => void;
+}
+
+function formatLocalTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, '0'))
+    .join(':');
 }
 
 function computeDepths(nodes: NodeMigrationRecord[]): Map<string, number> {
@@ -72,6 +81,7 @@ export function MigrationConsole({
   onPause,
   onCancel,
   onRetryFailed,
+  onRepairDegraded,
   onJobRefresh,
 }: MigrationConsoleProps) {
   const termRef = useRef<HTMLPreElement | null>(null);
@@ -386,6 +396,17 @@ export function MigrationConsole({
     return { byType, selected, completed, failed, skipped, pct };
   }, [job.nodes]);
 
+  const repairableCount = useMemo(() => {
+    const wbFailRe = /原生画板.*回写失败/;
+    return job.nodes.filter(
+      (n) =>
+        n.status === 'completed' &&
+        n.objType === 'docx' &&
+        (n.strategyUsed === 'word-fallback' ||
+          (n.strategyUsed === 'xml-high-fidelity' && (n.warnings ?? []).some((w) => wbFailRe.test(w)))),
+    ).length;
+  }, [job.nodes]);
+
   const canEditSelection = !running && (job.status === 'pending' || job.status === 'paused');
 
   return (
@@ -575,6 +596,15 @@ export function MigrationConsole({
 
           {!running && stats.completed > 0 && (
             <>
+              {repairableCount > 0 && onRepairDegraded && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={onRepairDegraded}
+                >
+                  原位重迁降级项 ({repairableCount})
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary"
@@ -838,7 +868,7 @@ export function MigrationConsole({
                           : ''
                     }`}
                   >
-                    <span className="log-ts">{entry.ts.slice(11, 19)}</span>
+                    <span className="log-ts">{formatLocalTime(entry.ts)}</span>
                     [{entry.level.toUpperCase()}] {entry.message}
                   </span>
                 ))}

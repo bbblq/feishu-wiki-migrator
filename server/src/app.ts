@@ -605,6 +605,28 @@ export function createApp(deps: AppDependencies = {}): {
     }),
   );
 
+  // --- In-Place Repair for Degraded Docs & Whiteboards ----------------------
+
+  app.post(
+    '/api/jobs/:jobId/repair-degraded',
+    asyncHandler(async (req, res) => {
+      const job = await jobStore.getJob(req.params.jobId);
+      if (!job) throw new HttpError(404, `未找到任务: ${req.params.jobId}`);
+      if (engine.isRunning(job.jobId)) {
+        throw new HttpError(409, '任务正在运行中，请等待完成或暂停后再执行原位重迁');
+      }
+      const rawTimeout = Number(req.body?.timeoutMinutes);
+      const timeoutMinutes = Number.isFinite(rawTimeout)
+        ? Math.max(1, Math.min(120, Math.round(rawTimeout)))
+        : Math.max(30, job.options.timeoutMinutes ?? 10);
+      const { adapter: source } = await getConfiguredAdapter('source');
+      const { adapter: target } = await getConfiguredAdapter('target');
+
+      void engine.repairDegradedNodes(job.jobId, { source, target }, { timeoutMinutes }).catch(() => undefined);
+      res.json({ ok: true, jobId: job.jobId, repairing: true, timeoutMinutes });
+    }),
+  );
+
   // --- Owner Matching & Batch Owner Transfer --------------------------------
 
   app.get(

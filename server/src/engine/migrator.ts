@@ -36,7 +36,13 @@ import {
   parseSheetTokenPair,
   populateEmbeddedSheet,
 } from './embeddedSheet';
-import { rewriteXmlInternalLinks, transformDocxXml } from './xmlTransformer';
+import {
+  parseAttrs,
+  resolveRefAttrs,
+  rewriteXmlInternalLinks,
+  transformDocxXml,
+  type WhiteboardInnerImage,
+} from './xmlTransformer';
 
 export interface MigrationEngineOptions {
   jobStore: JobStore;
@@ -373,6 +379,654 @@ export class MigrationEngine extends EventEmitter {
     return { job, ...stats };
   }
 
+  /**
+   * In-place repair for degraded nodes on an already-migrated job without creating duplicates
+   * or breaking Wiki child hierarchies:
+   *  - Type A: completed `docx` nodes with `strategyUsed === 'word-fallback'`
+   *    -> re-fetch XML, overwrite existing Org-B doc via `docs +update`, populate whiteboards/sheets natively.
+   *  - Type B: completed `docx` nodes with `strategyUsed === 'xml-high-fidelity'` and `原生画板.*回写失败` warnings
+   *    -> export raw whiteboard + inner images from Org A, upload to existing Org-B whiteboard token, update natively.
+   */
+  repairDegradedNodes(
+    jobId: string,
+    adapters: AdapterPair,
+    opts?: { timeoutMinutes?: number },
+  ): Promise<MigrationJob> {
+    if (this.runningPromises.has(jobId)) {
+      return Promise.reject(new Error('任务正在运行中，请等待完成或暂停后再执行原位重迁'));
+    }
+
+    const promise = this.executeRepairDegraded(jobId, adapters, opts).finally(() => {
+      this.runningPromises.delete(jobId);
+      this.activeControllers.delete(jobId);
+    });
+    this.runningPromises.set(jobId, promise);
+    return promise;
+  }
+
+  private async executeRepairDegraded(
+    jobId: string,
+    adapters: AdapterPair,
+    opts?: { timeoutMinutes?: number },
+  ): Promise<MigrationJob> {
+    const ctrl = { pause: false, cancel: false, abortWaiters: [] as Array<() => void> };
+    this.activeControllers.set(jobId, ctrl);
+
+    let job = await this.jobStore.getJob(jobId);
+    if (!job) throw new Error(`Job not found: ${jobId}`);
+
+    const stagingDir = this.jobStore.getJobStagingDir(jobId);
+    await fs.mkdir(path.join(stagingDir, 'media'), { recursive: true });
+    await fs.mkdir(path.join(stagingDir, 'docs'), { recursive: true });
+
+    const effectiveTimeoutMins = Math.max(
+      1,
+      Math.min(120, opts?.timeoutMinutes ?? Math.max(30, job.options.timeoutMinutes ?? 10)),
+    );
+    const ioTimeoutMs = effectiveTimeoutMins * 60_000;
+    const retryLimit = job.options.retryLimit;
+    const rewriteLinks = job.options.rewriteLinks;
+    const concurrency = Math.max(1, Math.min(32, job.options.concurrency ?? 4));
+    const jobMutex = new AsyncMutex();
+
+    const WB_FAIL_RE = /原生画板.*回写失败/;
+    const typeANodes = job.nodes.filter(
+      (n) => n.status === 'completed' && n.objType === 'docx' && n.strategyUsed === 'word-fallback' && n.targetObjToken,
+    );
+    const typeBNodes = job.nodes.filter(
+      (n) =>
+        n.status === 'completed' &&
+        n.objType === 'docx' &&
+        n.strategyUsed === 'xml-high-fidelity' &&
+        (n.targetObjToken || n.targetNodeToken || n.targetUrl) &&
+        (n.warnings ?? []).some((w) => WB_FAIL_RE.test(w)),
+    );
+
+    const prevStatus = job.status;
+    job.status = 'running';
+    job = await this.jobStore.saveJob(job);
+    this.emit('job:updated', { jobId, job });
+    await this.log(
+      jobId,
+      'info',
+      `开始原位重迁降级项：Word降级文档 ${typeANodes.length} 篇，原生画板修复 ${typeBNodes.length} 篇（超时 ${effectiveTimeoutMins} 分钟，并发 ${Math.min(concurrency, 4)}）`,
+    );
+
+    if (typeANodes.length === 0 && typeBNodes.length === 0) {
+      await this.log(jobId, 'info', '未检测到需要原位重迁的 Word 降级文档或失败画板');
+      job.status = prevStatus === 'running' ? 'completed' : prevStatus;
+      job = await this.jobStore.saveJob(job);
+      this.emit('job:updated', { jobId, job });
+      this.emit('job:finished', { jobId, job, report: buildMigrationReport(job) });
+      return job;
+    }
+
+    const tokenMap = { ...job.tokenMapping };
+    const urlMap = { ...(job.urlMapping ?? {}) };
+    const targetUserOpenId = await this.resolveTargetUserOpenId(adapters.target);
+    const sem = new AsyncSemaphore(Math.max(1, Math.min(concurrency, 4)));
+
+    let upgradedA = 0;
+    let failedA = 0;
+    let repairedB = 0;
+    let failedB = 0;
+
+    // Type A: In-place XML high-fidelity overwrite for word-fallback docx nodes
+    await Promise.all(
+      typeANodes.map((node) =>
+        sem.run(async () => {
+          if (ctrl.cancel || ctrl.pause) return;
+          const targetDocRef = node.targetUrl || node.targetNodeToken || node.targetObjToken!;
+          await this.log(jobId, 'info', `[原位重迁 A] 开始 XML 覆盖修复: ${node.title}`, node.nodeToken);
+          try {
+            const fetched = await this.withRetry(
+              jobId,
+              node.nodeToken,
+              'docs +fetch(repair-A)',
+              retryLimit,
+              () => adapters.source.fetchDocxXml(node.sourceUrl || node.nodeToken),
+              { ctrl },
+            );
+
+            let mediaSeq = 0;
+            const wbDownloadWarnings: string[] = [];
+            const transformed = await transformDocxXml({
+              xml: fetched.xml,
+              title: node.title,
+              referenceMap: fetched.referenceMap,
+              tokenMapping: tokenMap,
+              urlMapping: urlMap,
+              rewriteLinks,
+              mediaConcurrency: Math.min(8, Math.max(2, concurrency)),
+              downloadMedia: async (token, preferredName) => {
+                const idx = ++mediaSeq;
+                const ext = preferredName ? path.extname(preferredName) : '';
+                const safeBase = preferredName
+                  ? sanitizeFileSegment(path.basename(preferredName, ext), `media_${idx}`)
+                  : `${node.nodeToken}_rep_m${idx}`;
+                const relTarget = `./media/${node.nodeToken}_rep_${idx}_${safeBase}${ext}`;
+                const dl = await this.withRetry(
+                  jobId,
+                  node.nodeToken,
+                  `media-download(${token})`,
+                  retryLimit,
+                  () =>
+                    adapters.source.mediaDownload({
+                      token,
+                      type: 'media',
+                      outputPath: relTarget,
+                      cwd: stagingDir,
+                      timeoutMs: ioTimeoutMs,
+                    }),
+                  { ctrl },
+                );
+                return resolveSavedRelativeFile(stagingDir, relTarget, dl.savedPath);
+              },
+              exportWhiteboardNative: async (token) => {
+                const idx = ++mediaSeq;
+                const wbPayload = await this.exportRawWhiteboardPayload(
+                  jobId,
+                  node.nodeToken,
+                  token,
+                  idx,
+                  adapters.source,
+                  stagingDir,
+                  retryLimit,
+                  ioTimeoutMs,
+                  ctrl,
+                  wbDownloadWarnings,
+                );
+                if (wbPayload) return wbPayload;
+                try {
+                  const svgRel = `./media/${node.nodeToken}_rep_wb_${idx}.svg`;
+                  const exp = await this.withRetry(
+                    jobId,
+                    node.nodeToken,
+                    `whiteboard-export-svg(${token})`,
+                    retryLimit,
+                    () =>
+                      adapters.source.whiteboardExport({
+                        whiteboardToken: token,
+                        outputType: 'svg',
+                        outputPath: svgRel,
+                        cwd: stagingDir,
+                        timeoutMs: ioTimeoutMs,
+                      }),
+                    { ctrl },
+                  );
+                  const saved = await resolveSavedRelativeFile(stagingDir, svgRel, exp.savedPath);
+                  if (saved) return { format: 'svg', relPath: saved };
+                } catch {
+                  // fall through
+                }
+                return null;
+              },
+              downloadWhiteboard: async (token) => {
+                const idx = ++mediaSeq;
+                const relTarget = `./media/${node.nodeToken}_rep_wb_${idx}`;
+                const dl = await this.withRetry(
+                  jobId,
+                  node.nodeToken,
+                  `whiteboard-download(${token})`,
+                  retryLimit,
+                  () =>
+                    adapters.source.mediaDownload({
+                      token,
+                      type: 'whiteboard',
+                      outputPath: relTarget,
+                      cwd: stagingDir,
+                      timeoutMs: ioTimeoutMs,
+                    }),
+                  { ctrl },
+                );
+                return resolveSavedRelativeFile(stagingDir, relTarget, dl.savedPath);
+              },
+              exportEmbeddedSheet: async (spreadsheetToken, sheetId) =>
+                exportEmbeddedSheet({
+                  src: adapters.source,
+                  spreadsheetToken,
+                  sheetId,
+                  timeoutMs: ioTimeoutMs,
+                  withRetry: (label, fn) => this.withRetry(jobId, node.nodeToken, label, retryLimit, fn, { ctrl }),
+                }),
+            });
+
+            const nextWarnings = [...wbDownloadWarnings, ...transformed.warnings];
+            const repairRelPath = `./docs/${node.nodeToken}.repair.xml`;
+            await fs.writeFile(path.join(stagingDir, 'docs', `${node.nodeToken}.repair.xml`), transformed.xml, 'utf8');
+
+            await this.withRetry(
+              jobId,
+              node.nodeToken,
+              'docs +update(repair-A)',
+              retryLimit,
+              () =>
+                adapters.target.updateDocxOverwriteXml({
+                  doc: targetDocRef,
+                  xmlPath: repairRelPath,
+                  cwd: stagingDir,
+                  timeoutMs: ioTimeoutMs,
+                }),
+              { ctrl },
+            );
+
+            let savedXml = transformed.xml;
+            if (transformed.rawWhiteboardPayloads.length > 0 || transformed.embeddedSheetPayloads.length > 0) {
+              const refetched = await this.withRetry(
+                jobId,
+                node.nodeToken,
+                'docs +fetch(repair-A-tokens)',
+                retryLimit,
+                () => adapters.target.fetchDocxXml(targetDocRef),
+                { ctrl },
+              );
+
+              if (transformed.rawWhiteboardPayloads.length > 0) {
+                const dstWbTokens = extractWhiteboardTokensFromXml(refetched.xml, refetched.referenceMap);
+                const wbRes = await this.populateWhiteboardsOnTargetDoc({
+                  jobId,
+                  nodeToken: node.nodeToken,
+                  payloads: transformed.rawWhiteboardPayloads,
+                  targetWhiteboardTokens: dstWbTokens,
+                  dst: adapters.target,
+                  stagingDir,
+                  retryLimit,
+                  ioTimeoutMs,
+                  ctrl,
+                  filePrefix: `${node.nodeToken}_rep_wb`,
+                  targetUserOpenId,
+                });
+                nextWarnings.push(...wbRes.warnings);
+
+                let wbIdx = 0;
+                savedXml = savedXml.replace(/<whiteboard\s+type="blank"\s*\/>/gi, (match) => {
+                  const tok = dstWbTokens[wbIdx];
+                  wbIdx += 1;
+                  return tok ? `<whiteboard src="${tok}"/>` : match;
+                });
+              }
+
+              if (transformed.embeddedSheetPayloads.length > 0) {
+                const dstSheets = extractSheetTagsFromXml(refetched.xml);
+                if (dstSheets.length < transformed.embeddedSheetPayloads.length) {
+                  nextWarnings.push(
+                    `内嵌电子表格目标块数量不足（预期 ${transformed.embeddedSheetPayloads.length}，实际获取到 ${dstSheets.length}）`,
+                  );
+                }
+                for (let i = 0; i < Math.min(transformed.embeddedSheetPayloads.length, dstSheets.length); i += 1) {
+                  const payload = transformed.embeddedSheetPayloads[i];
+                  const dstSheet = dstSheets[i];
+                  try {
+                    await populateEmbeddedSheet({
+                      dst: adapters.target,
+                      targetSpreadsheetToken: dstSheet.spreadsheetToken,
+                      targetSheetId: dstSheet.sheetId,
+                      snapshot: payload.snapshot,
+                      stagingDir,
+                      filePrefix: `${node.nodeToken}_rep_sh_${i + 1}`,
+                      timeoutMs: ioTimeoutMs,
+                      withRetry: (label, fn) => this.withRetry(jobId, node.nodeToken, label, retryLimit, fn, { ctrl }),
+                    });
+                  } catch (shErr) {
+                    nextWarnings.push(
+                      `内嵌电子表格数据回填失败（原 token: ${payload.sourceToken}）: ${formatErrorMessage(shErr)}`,
+                    );
+                  }
+                }
+                let shIdx = 0;
+                savedXml = savedXml.replace(/<sheet\s+type="blank"\s*\/>/gi, (match) => {
+                  const dstSheet = dstSheets[shIdx];
+                  shIdx += 1;
+                  return dstSheet ? `<sheet token="${dstSheet.spreadsheetToken}" sheet-id="${dstSheet.sheetId}"/>` : match;
+                });
+              }
+            }
+
+            await fs.writeFile(path.join(stagingDir, 'docs', `${node.nodeToken}.xml`), savedXml, 'utf8');
+
+            upgradedA += 1;
+            await jobMutex.runExclusive(async () => {
+              const updated = await this.jobStore.updateNode(jobId, node.nodeToken, {
+                strategyUsed: 'xml-high-fidelity',
+                warnings: nextWarnings.length > 0 ? nextWarnings : undefined,
+                unresolvedLinks:
+                  transformed.unresolvedInternalLinks.length > 0 ? transformed.unresolvedInternalLinks : undefined,
+                hasSubPageList: transformed.hasSubPageList || undefined,
+                subPageListFixed: transformed.hasSubPageList ? true : node.subPageListFixed,
+              });
+              this.emit('node:updated', { jobId, node: updated.nodes.find((n) => n.nodeToken === node.nodeToken) });
+            });
+
+            await this.log(
+              jobId,
+              nextWarnings.length > 0 ? 'warn' : 'info',
+              `[原位重迁 A] 成功升级为 xml-high-fidelity: ${node.title}${nextWarnings.length > 0 ? `（含 ${nextWarnings.length} 条提示）` : ''}`,
+              node.nodeToken,
+            );
+          } catch (err) {
+            if (ctrl.cancel || ctrl.pause || (err instanceof Error && err.message === '__MIGRATION_ABORTED__')) return;
+            failedA += 1;
+            const msg = formatErrorMessage(err);
+            await this.log(jobId, 'error', `[原位重迁 A] 失败 ${node.title}: ${msg}`, node.nodeToken);
+          }
+        }),
+      ),
+    );
+
+    // Type B: In-place native whiteboard repair for xml-high-fidelity docs with failed whiteboard writes
+    await Promise.all(
+      typeBNodes.map((node) =>
+        sem.run(async () => {
+          if (ctrl.cancel || ctrl.pause) return;
+          const targetDocRef = node.targetUrl || node.targetNodeToken || node.targetObjToken!;
+          await this.log(jobId, 'info', `[原位重迁 B] 开始原生画板修复: ${node.title}`, node.nodeToken);
+          try {
+            const [srcFetched, dstFetched] = await Promise.all([
+              this.withRetry(
+                jobId,
+                node.nodeToken,
+                'docs +fetch(repair-B-src)',
+                retryLimit,
+                () => adapters.source.fetchDocxXml(node.sourceUrl || node.nodeToken),
+                { ctrl },
+              ),
+              this.withRetry(
+                jobId,
+                node.nodeToken,
+                'docs +fetch(repair-B-dst)',
+                retryLimit,
+                () => adapters.target.fetchDocxXml(targetDocRef),
+                { ctrl },
+              ),
+            ]);
+
+            const srcWbTokens = extractWhiteboardTokensFromXml(srcFetched.xml, srcFetched.referenceMap);
+            const dstWbTokens = extractWhiteboardTokensFromXml(dstFetched.xml, dstFetched.referenceMap);
+
+            if (srcWbTokens.length === 0 || dstWbTokens.length === 0) {
+              failedB += 1;
+              await this.log(
+                jobId,
+                'warn',
+                `[原位重迁 B] 画板数量不匹配跳过: ${node.title}（源 ${srcWbTokens.length}，目标 ${dstWbTokens.length}）`,
+                node.nodeToken,
+              );
+              return;
+            }
+
+            const pairCount = Math.min(srcWbTokens.length, dstWbTokens.length);
+            const wbWarnings: string[] = [];
+            const payloads: Array<{ sourceToken: string; relPath: string; innerImages?: WhiteboardInnerImage[] }> = [];
+            const pairedDstTokens: string[] = [];
+
+            for (let i = 0; i < pairCount; i += 1) {
+              const exp = await this.exportRawWhiteboardPayload(
+                jobId,
+                node.nodeToken,
+                srcWbTokens[i],
+                i + 1,
+                adapters.source,
+                stagingDir,
+                retryLimit,
+                ioTimeoutMs,
+                ctrl,
+                wbWarnings,
+              );
+              if (!exp) {
+                wbWarnings.push(`原生画板节点回写失败（原 token: ${srcWbTokens[i]}）: 源画板 raw 导出失败`);
+                continue;
+              }
+              payloads.push({
+                sourceToken: srcWbTokens[i],
+                relPath: exp.relPath,
+                innerImages: exp.innerImages,
+              });
+              pairedDstTokens.push(dstWbTokens[i]);
+            }
+
+            const wbRes = await this.populateWhiteboardsOnTargetDoc({
+              jobId,
+              nodeToken: node.nodeToken,
+              payloads,
+              targetWhiteboardTokens: pairedDstTokens,
+              dst: adapters.target,
+              stagingDir,
+              retryLimit,
+              ioTimeoutMs,
+              ctrl,
+              filePrefix: `${node.nodeToken}_rep_wb`,
+              targetUserOpenId,
+            });
+            wbWarnings.push(...wbRes.warnings);
+
+            const preservedWarnings = (node.warnings ?? []).filter(
+              (w) => !WB_FAIL_RE.test(w) && !/画板内嵌图片.*失败/.test(w),
+            );
+            const finalWarnings = [...preservedWarnings, ...wbWarnings];
+
+            if (wbRes.failedCount === 0 && wbWarnings.every((w) => !WB_FAIL_RE.test(w))) {
+              repairedB += 1;
+            } else {
+              failedB += 1;
+            }
+
+            await jobMutex.runExclusive(async () => {
+              const updated = await this.jobStore.updateNode(jobId, node.nodeToken, {
+                warnings: finalWarnings.length > 0 ? finalWarnings : undefined,
+              });
+              this.emit('node:updated', { jobId, node: updated.nodes.find((n) => n.nodeToken === node.nodeToken) });
+            });
+
+            await this.log(
+              jobId,
+              wbWarnings.length > 0 ? 'warn' : 'info',
+              `[原位重迁 B] 画板修复完成: ${node.title}（成功 ${wbRes.succeededCount}/${pairCount}${wbWarnings.length > 0 ? `，残留提示 ${wbWarnings.length}` : ''}）`,
+              node.nodeToken,
+            );
+          } catch (err) {
+            if (ctrl.cancel || ctrl.pause || (err instanceof Error && err.message === '__MIGRATION_ABORTED__')) return;
+            failedB += 1;
+            const msg = formatErrorMessage(err);
+            await this.log(jobId, 'error', `[原位重迁 B] 失败 ${node.title}: ${msg}`, node.nodeToken);
+          }
+        }),
+      ),
+    );
+
+    job = (await this.jobStore.getJob(jobId)) ?? job;
+    if (ctrl.cancel) {
+      job.status = 'cancelled';
+      await this.log(jobId, 'warn', '原位重迁任务已取消');
+    } else if (ctrl.pause) {
+      job.status = 'paused';
+      await this.log(jobId, 'info', '原位重迁任务已暂停');
+    } else {
+      job.status = prevStatus === 'running' ? 'completed' : prevStatus;
+      await this.log(
+        jobId,
+        failedA + failedB > 0 ? 'warn' : 'info',
+        `原位重迁完成：Word降级升级 ${upgradedA}/${typeANodes.length}（失败 ${failedA}），画板修复 ${repairedB}/${typeBNodes.length}（失败 ${failedB}）`,
+      );
+    }
+
+    job = await this.jobStore.saveJob(job);
+    this.emit('job:updated', { jobId, job });
+    this.emit('job:finished', { jobId, job, report: buildMigrationReport(job) });
+    return job;
+  }
+
+  private async exportRawWhiteboardPayload(
+    jobId: string,
+    nodeToken: string,
+    whiteboardToken: string,
+    idx: number,
+    src: LarkCliAdapter,
+    stagingDir: string,
+    retryLimit: number,
+    ioTimeoutMs: number,
+    ctrl: { pause: boolean; cancel: boolean; abortWaiters: Array<() => void> },
+    warnings: string[],
+  ): Promise<{ format: 'raw'; relPath: string; innerImages: WhiteboardInnerImage[] } | null> {
+    try {
+      const rawRel = `./media/${nodeToken}_wb_${idx}.json`;
+      const exp = await this.withRetry(
+        jobId,
+        nodeToken,
+        `whiteboard-export-raw(${whiteboardToken})`,
+        retryLimit,
+        () =>
+          src.whiteboardExport({
+            whiteboardToken,
+            outputType: 'raw',
+            outputPath: rawRel,
+            cwd: stagingDir,
+            timeoutMs: ioTimeoutMs,
+          }),
+        { ctrl },
+      );
+      const saved = await resolveSavedRelativeFile(stagingDir, rawRel, exp.savedPath);
+      if (!saved) return null;
+
+      const absRaw = path.resolve(stagingDir, saved.replace(/^\.\//, ''));
+      const rawText = await fs.readFile(absRaw, 'utf8');
+      const imgTokens = extractWhiteboardImageTokens(rawText);
+      const innerImages: WhiteboardInnerImage[] = [];
+
+      for (let k = 0; k < imgTokens.length; k += 1) {
+        const imgToken = imgTokens[k];
+        const imgRelBase = `./media/${nodeToken}_wbi_${idx}_${k + 1}`;
+        try {
+          const dl = await this.withRetry(
+            jobId,
+            nodeToken,
+            `whiteboard-inner-image-download(${imgToken})`,
+            retryLimit,
+            () =>
+              src.mediaDownload({
+                token: imgToken,
+                type: 'media',
+                outputPath: imgRelBase,
+                cwd: stagingDir,
+                timeoutMs: ioTimeoutMs,
+              }),
+            { ctrl },
+          );
+          const savedImgRel = await resolveSavedRelativeFile(stagingDir, imgRelBase, dl.savedPath);
+          if (!savedImgRel) continue;
+          const absImg = path.resolve(stagingDir, savedImgRel.replace(/^\.\//, ''));
+          let finalImgRel = savedImgRel;
+          if (!/\.(png|jpe?g|gif|webp|bmp)$/i.test(absImg)) {
+            const buf = await fs.readFile(absImg);
+            const ext = detectImageExtension(buf);
+            const renamedAbs = `${absImg}${ext}`;
+            await fs.rename(absImg, renamedAbs);
+            finalImgRel = `${savedImgRel}${ext}`;
+          }
+          innerImages.push({ sourceImageToken: imgToken, localRelPath: finalImgRel });
+        } catch (imgErr) {
+          warnings.push(
+            `画板内嵌图片下载失败（画板: ${whiteboardToken}, 图片: ${imgToken}）: ${formatErrorMessage(imgErr)}`,
+          );
+        }
+      }
+
+      return { format: 'raw', relPath: saved, innerImages };
+    } catch {
+      return null;
+    }
+  }
+
+  private async populateWhiteboardsOnTargetDoc(opts: {
+    jobId: string;
+    nodeToken: string;
+    payloads: Array<{ sourceToken: string; relPath: string; innerImages?: WhiteboardInnerImage[] }>;
+    targetWhiteboardTokens: string[];
+    dst: LarkCliAdapter;
+    stagingDir: string;
+    retryLimit: number;
+    ioTimeoutMs: number;
+    ctrl: { pause: boolean; cancel: boolean; abortWaiters: Array<() => void> };
+    filePrefix: string;
+    targetUserOpenId?: string;
+  }): Promise<{ succeededCount: number; failedCount: number; warnings: string[] }> {
+    const warnings: string[] = [];
+    let succeededCount = 0;
+    let failedCount = 0;
+    const count = Math.min(opts.payloads.length, opts.targetWhiteboardTokens.length);
+    if (opts.targetWhiteboardTokens.length < opts.payloads.length) {
+      warnings.push(
+        `原生画板目标块数量不足（预期 ${opts.payloads.length}，实际获取到 ${opts.targetWhiteboardTokens.length}）`,
+      );
+      failedCount += opts.payloads.length - opts.targetWhiteboardTokens.length;
+    }
+
+    for (let i = 0; i < count; i += 1) {
+      const wbPayload = opts.payloads[i];
+      const newWbToken = opts.targetWhiteboardTokens[i];
+      try {
+        const imageTokenMap: Record<string, string> = {};
+        for (const img of wbPayload.innerImages ?? []) {
+          try {
+            const uploaded = await this.withRetry(
+              opts.jobId,
+              opts.nodeToken,
+              `whiteboard-image-upload(${newWbToken})`,
+              opts.retryLimit,
+              () =>
+                opts.dst.mediaUpload({
+                  filePath: img.localRelPath,
+                  parentType: 'whiteboard',
+                  parentNode: newWbToken,
+                  cwd: opts.stagingDir,
+                  timeoutMs: opts.ioTimeoutMs,
+                }),
+              { ctrl: opts.ctrl },
+            );
+            imageTokenMap[img.sourceImageToken] = uploaded.fileToken;
+          } catch (upErr) {
+            warnings.push(
+              `画板内嵌图片上传失败（原画板: ${wbPayload.sourceToken}, 原图片: ${img.sourceImageToken}）: ${formatErrorMessage(upErr)}`,
+            );
+          }
+        }
+
+        const absRaw = path.resolve(opts.stagingDir, wbPayload.relPath.replace(/^\.\//, ''));
+        const rawText = await fs.readFile(absRaw, 'utf8');
+        const readyJson = prepareWhiteboardRawJsonForTarget(rawText, imageTokenMap, opts.targetUserOpenId);
+        const readyRelPath = `./media/${opts.filePrefix}_ready_${i + 1}.json`;
+        await fs.writeFile(
+          path.resolve(opts.stagingDir, readyRelPath.replace(/^\.\//, '')),
+          readyJson,
+          'utf8',
+        );
+
+        await this.withRetry(
+          opts.jobId,
+          opts.nodeToken,
+          `whiteboard-update(${newWbToken})`,
+          opts.retryLimit,
+          () =>
+            opts.dst.whiteboardUpdate({
+              whiteboardToken: newWbToken,
+              inputFormat: 'raw',
+              sourcePath: readyRelPath,
+              cwd: opts.stagingDir,
+              timeoutMs: opts.ioTimeoutMs,
+            }),
+          { ctrl: opts.ctrl },
+        );
+        succeededCount += 1;
+      } catch (wbErr) {
+        failedCount += 1;
+        warnings.push(
+          `原生画板节点回写失败（原 token: ${wbPayload.sourceToken}）: ${formatErrorMessage(wbErr)}`,
+        );
+      }
+    }
+
+    return { succeededCount, failedCount, warnings };
+  }
+
   run(jobId: string, adapters: AdapterPair): Promise<MigrationJob> {
     const existing = this.runningPromises.get(jobId);
     if (existing) return existing;
@@ -383,6 +1037,17 @@ export class MigrationEngine extends EventEmitter {
     });
     this.runningPromises.set(jobId, promise);
     return promise;
+  }
+
+  private async resolveTargetUserOpenId(dst: LarkCliAdapter): Promise<string | undefined> {
+    if (typeof dst.authStatus !== 'function') return undefined;
+    try {
+      const auth = await dst.authStatus();
+      const id = typeof auth?.openId === 'string' ? auth.openId.trim() : '';
+      return id || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async log(
@@ -521,6 +1186,7 @@ export class MigrationEngine extends EventEmitter {
     const jobOptions = { ...job.options };
     const targetSpaceId = job.targetSpaceId!;
     const rootTargetParent = job.targetParentNodeToken;
+    const targetUserOpenId = await this.resolveTargetUserOpenId(adapters.target);
 
     // Stage 1: Full dual-end parallel preparation pool (bounded by `concurrency`)
     // Runs Org A fetch/media/export/download AND Org B docs+create/cover/import concurrently!
@@ -548,6 +1214,7 @@ export class MigrationEngine extends EventEmitter {
             ctrl,
             createPacer,
             createSem,
+            targetUserOpenId,
           );
           return { ok: true, payload };
         } catch (error) {
@@ -839,6 +1506,7 @@ export class MigrationEngine extends EventEmitter {
     ctrl: { pause: boolean; cancel: boolean; abortWaiters: Array<() => void> },
     createPacer: AdaptivePacer,
     createSem: AsyncSemaphore,
+    targetUserOpenId?: string,
   ): Promise<PreparedPayload> {
     const retryLimit = options.retryLimit;
     const ioTimeoutMs = resolveIoTimeoutMs(options);
@@ -846,7 +1514,7 @@ export class MigrationEngine extends EventEmitter {
     switch (node.objType) {
       case 'docx':
         return this.prepareDocxDualEnd(
-          jobId, options, node, adapters, stagingDir, importMutex, tokenMapSnapshot, urlMapSnapshot, concurrency, ctrl, createPacer, createSem,
+          jobId, options, node, adapters, stagingDir, importMutex, tokenMapSnapshot, urlMapSnapshot, concurrency, ctrl, createPacer, createSem, targetUserOpenId,
         );
 
       case 'doc': {
@@ -944,6 +1612,7 @@ export class MigrationEngine extends EventEmitter {
     ctrl: { pause: boolean; cancel: boolean; abortWaiters: Array<() => void> },
     createPacer: AdaptivePacer,
     createSem: AsyncSemaphore,
+    targetUserOpenId?: string,
   ): Promise<PreparedMountableObj | PreparedEmptyDocx> {
     const retryLimit = options.retryLimit;
     const ioTimeoutMs = resolveIoTimeoutMs(options);
@@ -1004,28 +1673,19 @@ export class MigrationEngine extends EventEmitter {
           exportWhiteboardNative: async (token) => {
             const idx = ++mediaSeq;
             // Try 1: OpenAPI raw whiteboard nodes (editable native whiteboard!)
-            try {
-              const rawRel = `./media/${node.nodeToken}_wb_${idx}.json`;
-              const exp = await this.withRetry(
-                jobId,
-                node.nodeToken,
-                `whiteboard-export-raw(${token})`,
-                retryLimit,
-                () =>
-                  adapters.source.whiteboardExport({
-                    whiteboardToken: token,
-                    outputType: 'raw',
-                    outputPath: rawRel,
-                    cwd: stagingDir,
-                    timeoutMs: ioTimeoutMs,
-                  }),
-                { ctrl },
-              );
-              const saved = await resolveSavedRelativeFile(stagingDir, rawRel, exp.savedPath);
-              if (saved) return { format: 'raw', relPath: saved };
-            } catch {
-              // Try SVG next
-            }
+            const rawPayload = await this.exportRawWhiteboardPayload(
+              jobId,
+              node.nodeToken,
+              token,
+              idx,
+              adapters.source,
+              stagingDir,
+              retryLimit,
+              ioTimeoutMs,
+              ctrl,
+              warnings,
+            );
+            if (rawPayload) return rawPayload;
             // Try 2: SVG vector import into native whiteboard
             try {
               const svgRel = `./media/${node.nodeToken}_wb_${idx}.svg`;
@@ -1127,35 +1787,41 @@ export class MigrationEngine extends EventEmitter {
         }
         if (created.warnings?.length) warnings.push(...created.warnings);
 
-        // Populate newly created blank whiteboards with native raw OpenAPI node payloads!
+        // Track Phase 3 protected XML so populated native whiteboards & embedded sheets are never wiped out.
+        let phase3ProtectedXml = transformed.xml;
+        let phase3NeedsWrite = false;
+
+        // Populate newly created blank whiteboards with native editable raw OpenAPI node payloads!
+        // Re-uploads every inner image to Org B's new whiteboard token (`parent_type=whiteboard`),
+        // strips Org-A open_ids, and detaches invalid non-container parent_ids while preserving coordinates.
         if (transformed.rawWhiteboardPayloads.length > 0) {
           const newWbBlocks = (created.newBlocks ?? []).filter(
             (b) => b.blockType === 'whiteboard' && b.blockToken,
           );
-          for (let i = 0; i < Math.min(transformed.rawWhiteboardPayloads.length, newWbBlocks.length); i += 1) {
-            const wbPayload = transformed.rawWhiteboardPayloads[i];
-            const newWbToken = newWbBlocks[i].blockToken!;
-            try {
-              await this.withRetry(
-                jobId,
-                node.nodeToken,
-                `whiteboard-update(${newWbToken})`,
-                retryLimit,
-                () =>
-                  adapters.target.whiteboardUpdate({
-                    whiteboardToken: newWbToken,
-                    inputFormat: 'raw',
-                    sourcePath: wbPayload.relPath,
-                    cwd: stagingDir,
-                    timeoutMs: ioTimeoutMs,
-                  }),
-                { ctrl },
-              );
-            } catch (wbErr) {
-              warnings.push(
-                `原生画板节点回写失败（原 token: ${wbPayload.sourceToken}）: ${formatErrorMessage(wbErr)}`,
-              );
-            }
+          const wbRes = await this.populateWhiteboardsOnTargetDoc({
+            jobId,
+            nodeToken: node.nodeToken,
+            payloads: transformed.rawWhiteboardPayloads,
+            targetWhiteboardTokens: newWbBlocks.map((b) => b.blockToken!),
+            dst: adapters.target,
+            stagingDir,
+            retryLimit,
+            ioTimeoutMs,
+            ctrl,
+            filePrefix: `${node.nodeToken}_wb`,
+            targetUserOpenId,
+          });
+          warnings.push(...wbRes.warnings);
+
+          if (transformed.hasSubPageList || transformed.unresolvedInternalLinks.length > 0) {
+            let wbIdx = 0;
+            phase3ProtectedXml = phase3ProtectedXml.replace(/<whiteboard\s+type="blank"\s*\/>/gi, (match) => {
+              const blk = newWbBlocks[wbIdx];
+              wbIdx += 1;
+              if (!blk?.blockToken) return match;
+              phase3NeedsWrite = true;
+              return `<whiteboard src="${blk.blockToken}"/>`;
+            });
           }
         }
 
@@ -1217,14 +1883,18 @@ export class MigrationEngine extends EventEmitter {
           // so Phase 3 Wiki overwrite does NOT wipe out the populated sheets!
           if (transformed.hasSubPageList || transformed.unresolvedInternalLinks.length > 0) {
             let sheetIdx = 0;
-            const protectedXml = transformed.xml.replace(/<sheet\s+type="blank"\s*\/>/gi, (match) => {
+            phase3ProtectedXml = phase3ProtectedXml.replace(/<sheet\s+type="blank"\s*\/>/gi, (match) => {
               const dstSheet = targetSheets[sheetIdx];
               sheetIdx += 1;
               if (!dstSheet) return match;
+              phase3NeedsWrite = true;
               return `<sheet token="${dstSheet.spreadsheetToken}" sheet-id="${dstSheet.sheetId}"/>`;
             });
-            await fs.writeFile(path.join(stagingDir, 'docs', `${node.nodeToken}.xml`), protectedXml, 'utf8');
           }
+        }
+
+        if (phase3NeedsWrite) {
+          await fs.writeFile(path.join(stagingDir, 'docs', `${node.nodeToken}.xml`), phase3ProtectedXml, 'utf8');
         }
 
         if (finalCover) {
@@ -1858,6 +2528,211 @@ function isEmptyDocxXml(xml: string): boolean {
   const withoutTitle = xml.replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, '');
   const withoutEmptyParas = withoutTitle.replace(/<p\b[^>]*>\s*<\/p>/gi, '');
   return withoutEmptyParas.trim().length === 0;
+}
+
+const OPEN_ID_RE = /^ou_[a-f0-9]+$/i;
+const BOARD_CONTAINER_TYPES = new Set(['group', 'table', 'section', 'life_line']);
+
+export function detectImageExtension(buf: Buffer): string {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return '.png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return '.jpg';
+  }
+  if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return '.gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return '.webp';
+  }
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
+    return '.bmp';
+  }
+  return '.png';
+}
+
+export function extractWhiteboardTokensFromXml(
+  xml: string,
+  referenceMap?: Record<string, Record<string, Record<string, unknown>>>,
+): string[] {
+  const tokens: string[] = [];
+  const re = /<whiteboard\b([^>]*?)(?:\/>|>([\s\S]*?)<\/whiteboard>)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(xml)) !== null) {
+    const rawAttrs = parseAttrs(m[1] ?? '');
+    const attrs = resolveRefAttrs(rawAttrs, ['whiteboard', 'board'], referenceMap);
+    if (attrs.type === 'blank') continue;
+    const token = (attrs.token || attrs.src || attrs['whiteboard-id'] || '').trim();
+    if (token) tokens.push(token);
+  }
+  return tokens;
+}
+
+export function extractWhiteboardImageTokens(rawJsonText: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJsonText);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as Record<string, unknown>).nodes)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const node of (parsed as { nodes: unknown[] }).nodes) {
+    if (!node || typeof node !== 'object') continue;
+    const n = node as Record<string, unknown>;
+    if (n.type !== 'image') continue;
+    const img = n.image && typeof n.image === 'object' ? (n.image as Record<string, unknown>) : null;
+    const tok = typeof img?.token === 'string' ? img.token.trim() : '';
+    if (tok && !seen.has(tok)) {
+      seen.add(tok);
+      tokens.push(tok);
+    }
+  }
+  return tokens;
+}
+
+function stripOrgAOpenIds(value: unknown, targetUserOpenId?: string): { value: unknown; changed: boolean } {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const r = stripOrgAOpenIds(item, targetUserOpenId);
+      if (r.changed) changed = true;
+      return r.value;
+    });
+    return { value: next, changed };
+  }
+  if (value && typeof value === 'object') {
+    let changed = false;
+    const obj = value as Record<string, unknown>;
+    const next: Record<string, unknown> = {};
+    let touchedUserId = false;
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === 'string' && OPEN_ID_RE.test(v.trim())) {
+        changed = true;
+        if (k === 'user_id') {
+          touchedUserId = true;
+          if (targetUserOpenId) {
+            next[k] = targetUserOpenId;
+          }
+        }
+        continue;
+      }
+      const r = stripOrgAOpenIds(v, targetUserOpenId);
+      if (r.changed) changed = true;
+      next[k] = r.value;
+    }
+    if (touchedUserId && 'show_author_info' in next) {
+      next.show_author_info = false;
+    }
+    return { value: next, changed };
+  }
+  return { value, changed: false };
+}
+
+/**
+ * Prepare exported Org-A OpenAPI raw whiteboard JSON for native creation in Org B:
+ *  1. Rewrite every `type: "image"` node's `image.token` using `imageTokenMap` (dropping unmapped ones).
+ *  2. Recursively strip Org-A `ou_...` open_ids; for `sticky_note.user_id`, substitute `targetUserOpenId`
+ *     when provided (Feishu requires a valid `user_id` on sticky notes) while setting `show_author_info = false`.
+ *  3. Detach children whose `parent_id` points to a non-container node (e.g. `mind_map`),
+ *     converting relative `(x, y)` to canvas coordinates to avoid `code=2890002`.
+ */
+export function prepareWhiteboardRawJsonForTarget(
+  rawJsonText: string,
+  imageTokenMap: Record<string, string>,
+  targetUserOpenId?: string,
+): string {
+  const normalizedTargetUser = targetUserOpenId?.trim() || undefined;
+  const parsed = JSON.parse(rawJsonText) as { nodes?: Array<Record<string, unknown>> };
+  if (!parsed || !Array.isArray(parsed.nodes)) {
+    return rawJsonText;
+  }
+
+  const droppedIds = new Set<string>();
+  const keptNodes: Array<Record<string, unknown>> = [];
+
+  for (const rawNode of parsed.nodes) {
+    if (!rawNode || typeof rawNode !== 'object') continue;
+    const node = { ...rawNode };
+    if (node.type === 'image') {
+      const img = node.image && typeof node.image === 'object' ? { ...(node.image as Record<string, unknown>) } : null;
+      const oldTok = typeof img?.token === 'string' ? img.token.trim() : '';
+      const mappedTok = oldTok ? imageTokenMap[oldTok] : undefined;
+      if (img && mappedTok) {
+        img.token = mappedTok;
+        node.image = img;
+        keptNodes.push(node);
+      } else {
+        if (typeof node.id === 'string') droppedIds.add(node.id);
+      }
+      continue;
+    }
+    keptNodes.push(node);
+  }
+
+  // Strip Org-A open_ids (or rewrite sticky_note.user_id to Org-B open_id) & set show_author_info = false
+  const sanitized = stripOrgAOpenIds({ ...parsed, nodes: keptNodes }, normalizedTargetUser).value as {
+    nodes: Array<Record<string, unknown>>;
+  };
+
+  if (normalizedTargetUser) {
+    for (const n of sanitized.nodes) {
+      if (n.type === 'sticky_note') {
+        const sn =
+          n.sticky_note && typeof n.sticky_note === 'object'
+            ? { ...(n.sticky_note as Record<string, unknown>) }
+            : {};
+        if (!sn.user_id) {
+          sn.user_id = normalizedTargetUser;
+        }
+        if ('show_author_info' in sn) {
+          sn.show_author_info = false;
+        }
+        n.sticky_note = sn;
+      }
+    }
+  }
+
+  // Fix invalid non-container parent_id references (e.g. image -> parent:mind_map -> code=2890002)
+  const nodeById = new Map<string, Record<string, unknown>>();
+  for (const n of sanitized.nodes) {
+    if (typeof n.id === 'string') {
+      nodeById.set(n.id, n);
+    }
+    if (droppedIds.size > 0 && Array.isArray(n.children)) {
+      n.children = n.children.filter((cid) => typeof cid === 'string' && !droppedIds.has(cid));
+    }
+  }
+
+  for (const n of sanitized.nodes) {
+    const pid = typeof n.parent_id === 'string' ? n.parent_id : '';
+    if (!pid) continue;
+    const parent = nodeById.get(pid);
+    if (!parent || !BOARD_CONTAINER_TYPES.has(String(parent.type ?? ''))) {
+      if (parent) {
+        const px = typeof parent.x === 'number' ? parent.x : 0;
+        const py = typeof parent.y === 'number' ? parent.y : 0;
+        const cx = typeof n.x === 'number' ? n.x : 0;
+        const cy = typeof n.y === 'number' ? n.y : 0;
+        n.x = cx + px;
+        n.y = cy + py;
+        if (Array.isArray(parent.children) && typeof n.id === 'string') {
+          parent.children = parent.children.filter((cid) => cid !== n.id);
+        }
+      }
+      delete n.parent_id;
+    }
+  }
+
+  return JSON.stringify(sanitized);
 }
 
 function resolveIoTimeoutMs(options: MigrationJob['options']): number {

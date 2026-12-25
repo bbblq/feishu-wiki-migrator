@@ -169,4 +169,29 @@ describe('transformDocxXml', () => {
     expect(result.warnings).toHaveLength(1);
     expect(result.warnings[0]).toContain('sht_fail');
   });
+
+  it('unwraps <synced-source> and <synced_source> wrapper tags while preserving inner content and attachments with zero warnings', async () => {
+    const xml = [
+      '<title>周报W04</title>',
+      '<synced-source id="sync_1"><p>核心内容</p><figure view-type="Card"><source token="att_sync_1" name="汇报.pdf"/></figure></synced-source>',
+      '<synced_source id="sync_2"><p>嵌套内容</p></synced_source>',
+    ].join('\n');
+
+    const result = await transformDocxXml({
+      xml,
+      title: '周报W04',
+      tokenMapping: {},
+      urlMapping: {},
+      rewriteLinks: true,
+      downloadMedia: async (token, preferredName) => `./media/${token}_${preferredName ?? 'file.bin'}`,
+      downloadWhiteboard: async () => null,
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.downloadedAttachmentCount).toBe(1);
+    expect(result.xml).not.toMatch(/<\/?synced[-_]source\b/i);
+    expect(result.xml).toContain('<p>核心内容</p>');
+    expect(result.xml).toContain('<figure view-type="Card"><source path="@./media/att_sync_1_汇报.pdf" name="汇报.pdf"/></figure>');
+    expect(result.xml).toContain('<p>嵌套内容</p>');
+  });
 });
