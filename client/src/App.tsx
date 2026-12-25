@@ -467,7 +467,7 @@ export function App() {
               checked={options.rewriteLinks}
               onChange={(e) => setOptions((o) => ({ ...o, rewriteLinks: e.target.checked }))}
             />
-            <span>自动重写站内 Wiki 互链</span>
+            <span>自动重写站内 Wiki 互链（跨空间/外部引用保留原链接并提示）</span>
           </label>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginLeft: 'auto', flexWrap: 'wrap' }}>

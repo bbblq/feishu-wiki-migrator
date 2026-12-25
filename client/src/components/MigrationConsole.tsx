@@ -168,15 +168,19 @@ export function MigrationConsole({
     try {
       const res = await api.runPostFixup(job.jobId);
       onJobRefresh?.(res.job);
+      const extSuffix =
+        externalLinkSummary.docCount > 0
+          ? `（另有 ${externalLinkSummary.docCount} 篇含指向本次迁移范围之外的跨空间引用，已保留原链接）`
+          : '';
       if (res.failedCount && res.failedCount > 0) {
         setFixupMsg(
-          `修复完成 ${res.fixedCount} 篇，失败 ${res.failedCount} 篇（示例：${res.errors?.[0] ?? '未知错误'}）`,
+          `修复完成 ${res.fixedCount} 篇，失败 ${res.failedCount} 篇（示例：${res.errors?.[0] ?? '未知错误'}）${extSuffix}`,
         );
       } else {
         setFixupMsg(
           res.fixedCount > 0
-            ? `修复完成：共更新 ${res.fixedCount} 篇文档（含 ${res.subPageListCount} 篇子页面列表、${res.linksCount} 处前向互链）`
-            : '检测完毕：没有需要额外回填的子页面列表或前向互链。',
+            ? `修复完成：共更新 ${res.fixedCount} 篇文档（含 ${res.subPageListCount} 篇子页面列表、${res.linksCount} 处前向互链）${extSuffix}`
+            : `检测完毕：没有需要额外回填的子页面列表或前向互链。${extSuffix}`,
         );
       }
     } catch (err) {
@@ -406,6 +410,22 @@ export function MigrationConsole({
           (n.strategyUsed === 'xml-high-fidelity' && (n.warnings ?? []).some((w) => wbFailRe.test(w)))),
     ).length;
   }, [job.nodes]);
+
+  const externalLinkSummary = useMemo(() => {
+    let docCount = 0;
+    let refCount = 0;
+    const tokMap = job.tokenMapping ?? {};
+    const urlMap = job.urlMapping ?? {};
+    for (const n of job.nodes) {
+      if (n.status !== 'completed' || !n.unresolvedLinks?.length) continue;
+      const remaining = n.unresolvedLinks.filter((tok) => !tokMap[tok] && !urlMap[tok]);
+      if (remaining.length > 0) {
+        docCount += 1;
+        refCount += remaining.length;
+      }
+    }
+    return { docCount, refCount };
+  }, [job.nodes, job.tokenMapping, job.urlMapping]);
 
   const canEditSelection = !running && (job.status === 'pending' || job.status === 'paused');
 
@@ -877,6 +897,14 @@ export function MigrationConsole({
             )}
           </pre>
         </div>
+
+        {/* Cross-space / out-of-scope Wiki link notice */}
+        {!running && externalLinkSummary.docCount > 0 && (
+          <div className="report-box" style={{ marginTop: 0, marginBottom: 12 }}>
+            跨空间 / 范围外引用提示：共 <strong>{externalLinkSummary.docCount}</strong> 篇文档包含{' '}
+            <strong>{externalLinkSummary.refCount}</strong> 处指向本次迁移知识库之外（其他空间或个人空间）的文档链接，因无法确定目标位置，已保留原链接未作替换。
+          </div>
+        )}
 
         {/* Degradations & Failures Summary */}
         {report && (report.failures.length > 0 || report.degradations.length > 0) && (
