@@ -214,9 +214,10 @@ export function rewriteXmlInternalLinks(
   let rewrittenLinkCount = 0;
   const unresolvedInternalLinks: string[] = [];
 
-  const CITE_DOC_RE = /<cite\b([^>]*?type\s*=\s*["']doc["'][^>]*?)\/>/gi;
-  xml = xml.replace(CITE_DOC_RE, (full, attrStr) => {
+  const CITE_RE = /<cite\b([^>]*?)(?:\/>|>([\s\S]*?)<\/cite>)/gi;
+  xml = xml.replace(CITE_RE, (full, attrStr, inner) => {
     const attrs = resolveRefAttrs(parseAttrs(attrStr), ['cite', 'doc'], referenceMap);
+    if (attrs.type !== 'doc') return full;
     const oldDocId = attrs['doc-id'] || attrs.token;
     if (!oldDocId) return full;
     const mapped = tokenMapping[oldDocId];
@@ -224,7 +225,9 @@ export function rewriteXmlInternalLinks(
       rewrittenLinkCount += 1;
       const nextAttrs: Record<string, string> = { ...attrs, 'doc-id': mapped };
       delete nextAttrs.ref;
-      return `<cite${serializeAttrs(nextAttrs)}/>`;
+      delete nextAttrs['table-id'];
+      delete nextAttrs['view-id'];
+      return inner ? `<cite${serializeAttrs(nextAttrs)}>${inner}</cite>` : `<cite${serializeAttrs(nextAttrs)}/>`;
     }
     if (!unresolvedInternalLinks.includes(oldDocId)) {
       unresolvedInternalLinks.push(oldDocId);

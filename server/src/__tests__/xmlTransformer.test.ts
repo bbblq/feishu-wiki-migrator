@@ -194,4 +194,33 @@ describe('transformDocxXml', () => {
     expect(result.xml).toContain('<figure view-type="Card"><source path="@./media/att_sync_1_汇报.pdf" name="汇报.pdf"/></figure>');
     expect(result.xml).toContain('<p>嵌套内容</p>');
   });
+
+  it('rewrites paired <cite type="doc"></cite> links, strips stale table-id/view-id, and records unmapped cites', async () => {
+    const xml = [
+      '<title>周报</title>',
+      '<p>需求池：<cite doc-id="old_wk_1" file-type="wiki" table-id="tblOld" title="需求池" type="doc" view-id="vewOld"></cite></p>',
+      '<p>外部表：<cite doc-id="ext_wk_2" file-type="wiki" table-id="tblExt" title="外部表" type="doc"></cite></p>',
+      '<p>普通文本引用：<cite doc-id="old_doc_3" type="doc">说明</cite></p>',
+    ].join('\n');
+
+    const result = await transformDocxXml({
+      xml,
+      title: '周报',
+      tokenMapping: { old_wk_1: 'new_wk_1', old_doc_3: 'new_doc_3' },
+      urlMapping: {},
+      rewriteLinks: true,
+      downloadMedia: async () => null,
+      downloadWhiteboard: async () => null,
+    });
+
+    expect(result.rewrittenLinkCount).toBe(2);
+    expect(result.unresolvedInternalLinks).toEqual(['ext_wk_2']);
+    expect(result.xml).toContain('doc-id="new_wk_1"');
+    expect(result.xml).toContain('file-type="wiki"');
+    expect(result.xml).toContain('title="需求池"');
+    expect(result.xml).not.toContain('tblOld');
+    expect(result.xml).not.toContain('vewOld');
+    expect(result.xml).toContain('<cite doc-id="new_doc_3" type="doc">说明</cite>');
+    expect(result.xml).toContain('doc-id="ext_wk_2"');
+  });
 });

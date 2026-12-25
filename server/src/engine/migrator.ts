@@ -1813,16 +1813,14 @@ export class MigrationEngine extends EventEmitter {
           });
           warnings.push(...wbRes.warnings);
 
-          if (transformed.hasSubPageList || transformed.unresolvedInternalLinks.length > 0) {
-            let wbIdx = 0;
-            phase3ProtectedXml = phase3ProtectedXml.replace(/<whiteboard\s+type="blank"\s*\/>/gi, (match) => {
-              const blk = newWbBlocks[wbIdx];
-              wbIdx += 1;
-              if (!blk?.blockToken) return match;
-              phase3NeedsWrite = true;
-              return `<whiteboard src="${blk.blockToken}"/>`;
-            });
-          }
+          let wbIdx = 0;
+          phase3ProtectedXml = phase3ProtectedXml.replace(/<whiteboard\s+type="blank"\s*\/>/gi, (match) => {
+            const blk = newWbBlocks[wbIdx];
+            wbIdx += 1;
+            if (!blk?.blockToken) return match;
+            phase3NeedsWrite = true;
+            return `<whiteboard src="${blk.blockToken}"/>`;
+          });
         }
 
         // Populate newly created blank embedded sheets with values, formulas, styles, borders, widths, heights & merges!
@@ -1880,17 +1878,15 @@ export class MigrationEngine extends EventEmitter {
 
           // Phase 3 protection: replace `<sheet type="blank"/>` placeholders in the saved XML
           // with the newly populated Org B `<sheet token="..." sheet-id="..."/>` references
-          // so Phase 3 Wiki overwrite does NOT wipe out the populated sheets!
-          if (transformed.hasSubPageList || transformed.unresolvedInternalLinks.length > 0) {
-            let sheetIdx = 0;
-            phase3ProtectedXml = phase3ProtectedXml.replace(/<sheet\s+type="blank"\s*\/>/gi, (match) => {
-              const dstSheet = targetSheets[sheetIdx];
-              sheetIdx += 1;
-              if (!dstSheet) return match;
-              phase3NeedsWrite = true;
-              return `<sheet token="${dstSheet.spreadsheetToken}" sheet-id="${dstSheet.sheetId}"/>`;
-            });
-          }
+          // so any future Phase 3 / post-fixup overwrite does NOT wipe out the populated sheets!
+          let sheetIdx = 0;
+          phase3ProtectedXml = phase3ProtectedXml.replace(/<sheet\s+type="blank"\s*\/>/gi, (match) => {
+            const dstSheet = targetSheets[sheetIdx];
+            sheetIdx += 1;
+            if (!dstSheet) return match;
+            phase3NeedsWrite = true;
+            return `<sheet token="${dstSheet.spreadsheetToken}" sheet-id="${dstSheet.sheetId}"/>`;
+          });
         }
 
         if (phase3NeedsWrite) {
@@ -2209,17 +2205,53 @@ export class MigrationEngine extends EventEmitter {
               : { xml: finalXml, rewrittenLinkCount: 0, unresolvedInternalLinks: node.unresolvedLinks ?? [] };
             finalXml = pass.xml;
 
+            const targetDocRef = node.targetUrl || node.targetNodeToken || node.targetObjToken!;
+            const hasBlankSheet = /<sheet\s+type="blank"\s*\/>/i.test(finalXml);
+            const hasBlankWb = /<whiteboard\s+type="blank"\s*\/>/i.test(finalXml);
+            if (hasBlankSheet || hasBlankWb) {
+              const liveTarget = await this.withRetry(
+                jobId,
+                node.nodeToken,
+                'docs +fetch(phase3-protect)',
+                retryLimit,
+                () => adapters.target.fetchDocxXml(targetDocRef),
+              );
+              if (hasBlankSheet) {
+                const liveSheets = extractSheetTagsFromXml(liveTarget.xml);
+                let shIdx = 0;
+                finalXml = finalXml.replace(/<sheet\s+type="blank"\s*\/>/gi, (match) => {
+                  const dstSheet = liveSheets[shIdx];
+                  shIdx += 1;
+                  return dstSheet
+                    ? `<sheet token="${dstSheet.spreadsheetToken}" sheet-id="${dstSheet.sheetId}"/>`
+                    : match;
+                });
+              }
+              if (hasBlankWb) {
+                const liveWbs = extractWhiteboardTokensFromXml(liveTarget.xml, liveTarget.referenceMap);
+                let wbIdx = 0;
+                finalXml = finalXml.replace(/<whiteboard\s+type="blank"\s*\/>/gi, (match) => {
+                  const tok = liveWbs[wbIdx];
+                  wbIdx += 1;
+                  return tok ? `<whiteboard src="${tok}"/>` : match;
+                });
+              }
+            }
+
             const fixupRelPath = `./docs/${node.nodeToken}.fixup.xml`;
             await fs.writeFile(path.join(stagingDir, 'docs', `${node.nodeToken}.fixup.xml`), finalXml, 'utf8');
 
             await this.withRetry(jobId, node.nodeToken, 'docs +update(phase3-fixup)', retryLimit, () =>
               adapters.target.updateDocxOverwriteXml({
-                doc: node.targetUrl || node.targetNodeToken || node.targetObjToken!,
+                doc: targetDocRef,
                 xmlPath: fixupRelPath,
                 cwd: stagingDir,
                 timeoutMs: ioTimeoutMs,
               }),
             );
+
+            // Persist rewritten XML back to canonical staging file so subsequent post-fixup runs are idempotent
+            await fs.writeFile(path.join(stagingDir, 'docs', `${node.nodeToken}.xml`), finalXml, 'utf8');
 
             fixedCount += 1;
             if (hasSubPage) subPageListCount += 1;

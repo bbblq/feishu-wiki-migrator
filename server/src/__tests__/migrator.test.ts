@@ -1254,4 +1254,72 @@ describe('MigrationEngine', () => {
     expect(uploadedWbJsonB).toContain('dst_wb_img_b1');
     expect(nodeB.warnings).toEqual(['存在未支持的内嵌多维表格（degrade_code=5002）']);
   });
+
+  it('runPostFixup rewrites paired <cite type="doc"></cite> links, protects blank <sheet/> blocks from live doc, and is idempotent', async () => {
+    const { mkdir } = await import('node:fs/promises');
+    const { source, target } = createMockAdapters();
+    let writtenXml = '';
+
+    (target.updateDocxOverwriteXml as ReturnType<typeof vi.fn>).mockImplementation(
+      async ({ xmlPath, cwd }: { xmlPath: string; cwd: string }) => {
+        writtenXml = await readFile(path.resolve(cwd, xmlPath.replace(/^\.\//, '')), 'utf8');
+        return {};
+      },
+    );
+    Object.assign(target, {
+      fetchDocxXml: vi.fn().mockResolvedValue({
+        xml: '<title>方案</title><sheet id="s1" sheet-id="sid_live" token="sht_live"></sheet>',
+        documentId: 'dst_doc_1',
+        raw: {},
+      }),
+    });
+
+    const job = await jobStore.createJob(
+      { docxMode: 'xml-first', copyCovers: false, rewriteLinks: true, retryLimit: 1, concurrency: 2 },
+      {
+        jobId: 'job-postfixup-cite',
+        sourceSpaceId: 'sp_src',
+        targetSpaceId: 'sp_dst',
+        tokenMapping: { old_wk_target: 'new_wk_target' },
+        nodes: [
+          {
+            nodeToken: 'wk_src_doc',
+            title: '方案',
+            nodeType: 'origin',
+            objType: 'docx',
+            sourceObjToken: 'dox_src_1',
+            targetNodeToken: 'dst_wk_1',
+            targetObjToken: 'dst_doc_1',
+            targetUrl: 'https://org-b.feishu.cn/wiki/dst_wk_1',
+            strategyUsed: 'xml-high-fidelity',
+            status: 'completed',
+            attempts: 1,
+          },
+        ],
+      },
+    );
+    job.status = 'completed';
+    await jobStore.saveJob(job);
+
+    const stagingDocsDir = path.join(jobStore.getJobStagingDir(job.jobId), 'docs');
+    await mkdir(stagingDocsDir, { recursive: true });
+    await writeFile(
+      path.join(stagingDocsDir, 'wk_src_doc.xml'),
+      '<title>方案</title><p><cite doc-id="old_wk_target" file-type="wiki" table-id="tblOld" title="目标表" type="doc"></cite></p><sheet type="blank"/>',
+      'utf8',
+    );
+
+    const first = await engine.runPostFixup(job.jobId, { source, target });
+    expect(first.fixedCount).toBe(1);
+    expect(first.linksCount).toBe(1);
+    expect(first.failedCount).toBe(0);
+    expect(writtenXml).toContain('doc-id="new_wk_target"');
+    expect(writtenXml).not.toContain('tblOld');
+    expect(writtenXml).toContain('<sheet token="sht_live" sheet-id="sid_live"/>');
+    expect(writtenXml).not.toContain('<sheet type="blank"/>');
+
+    // Second run must be idempotent (0 rewritten docs)
+    const second = await engine.runPostFixup(job.jobId, { source, target });
+    expect(second.fixedCount).toBe(0);
+  });
 });
